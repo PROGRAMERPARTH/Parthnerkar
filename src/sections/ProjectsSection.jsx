@@ -31,13 +31,14 @@ const EMPTY_FORM = {
 
 export default function ProjectsSection() {
   const { isDark } = useTheme();
-  const { isAuthenticated, projects, addProject, updateProject, deleteProject } = useData();
+  const { projects, addProject, updateProject, deleteProject } = useData();
   const [modalOpen, setModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState(null);
   const [editingProject, setEditingProject] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [searchQuery, setSearchQuery] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
 
   // Filtered projects
   const filteredProjects = useMemo(() => {
@@ -45,14 +46,14 @@ export default function ProjectsSection() {
     const q = searchQuery.toLowerCase();
     return projects.filter(
       (p) =>
-        p.title.toLowerCase().includes(q) ||
-        p.description.toLowerCase().includes(q) ||
-        p.techStack.toLowerCase().includes(q)
+        (p.title || '').toLowerCase().includes(q) ||
+        (p.description || '').toLowerCase().includes(q) ||
+        (p.techStack || '').toLowerCase().includes(q)
     );
   }, [projects, searchQuery]);
 
   // ---- Handlers ----
-  const executeAction = (action) => {
+  const executeAction = async (action) => {
     if (!action) return;
     if (action.type === 'add') {
       setEditingProject(null);
@@ -62,24 +63,31 @@ export default function ProjectsSection() {
       const project = action.payload;
       setEditingProject(project);
       setForm({
-        title: project.title,
-        description: project.description,
-        techStack: project.techStack,
-        githubUrl: project.githubUrl,
-        liveUrl: project.liveUrl,
+        title: project.title || '',
+        description: project.description || '',
+        techStack: project.techStack || '',
+        githubUrl: project.githubUrl || '',
+        liveUrl: project.liveUrl || '',
       });
       setModalOpen(true);
     } else if (action.type === 'delete') {
       const { id, title } = action.payload;
-      deleteProject(id);
-      toast.success(`"${title}" deleted`);
+      const result = await deleteProject(id);
+      if (result.success) {
+        toast.success(`"${title}" deleted`);
+      } else {
+        toast.error(result.error || `Failed to delete "${title}"`);
+      }
+    } else if (action.type === 'reauth-submit') {
+      setModalOpen(true);
     }
   };
 
   const executePendingAction = () => {
-    executeAction(pendingAction);
+    const action = pendingAction;
     setPendingAction(null);
     setAuthModalOpen(false);
+    executeAction(action);
   };
 
   const requireAuth = (action) => {
@@ -91,8 +99,9 @@ export default function ProjectsSection() {
   const openAdd = () => requireAuth({ type: 'add' });
   const openEdit = (project) => requireAuth({ type: 'edit', payload: project });
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!form.title.trim() || !form.description.trim() || !form.techStack.trim()) {
       toast.error('Project title, description, and tech stack are required');
       return;
@@ -104,14 +113,26 @@ export default function ProjectsSection() {
       return;
     }
     const project = { ...form, githubUrl: githubUrl || '', liveUrl: liveUrl || '' };
-    if (editingProject) {
-      updateProject(editingProject.id, project);
-      toast.success('Project updated!');
-    } else {
-      addProject(project);
-      toast.success('Project added!');
+    setIsSaving(true);
+    const result = editingProject
+      ? await updateProject(editingProject.id, project)
+      : await addProject(project);
+    setIsSaving(false);
+
+    if (result.success) {
+      toast.success(editingProject ? 'Project updated!' : 'Project added!');
+      setModalOpen(false);
+      return;
     }
-    setModalOpen(false);
+
+    if (result.status === 401) {
+      toast.error('Your session expired. Please verify your password and click Save again.');
+      setModalOpen(false);
+      requireAuth({ type: 'reauth-submit' });
+      return;
+    }
+
+    toast.error(result.error || 'Failed to save project to database.');
   };
 
   const handleDelete = (id, title) => {
@@ -210,16 +231,20 @@ export default function ProjectsSection() {
 
                 {/* Tech stack badges */}
                 <div className="flex flex-wrap gap-1.5 mb-4">
-                  {project.techStack.split(',').map((tech) => (
+                  {(project.techStack || '')
+                    .split(',')
+                    .map((tech) => tech.trim())
+                    .filter(Boolean)
+                    .map((tech, idx) => (
                     <span
-                      key={tech.trim()}
+                      key={`${tech}-${idx}`}
                       className={`text-xs px-2.5 py-1 rounded-full font-medium ${
                         isDark
                           ? 'bg-primary-500/15 text-primary-300'
                           : 'bg-primary-50 text-primary-600'
                       }`}
                     >
-                      {tech.trim()}
+                      {tech}
                     </span>
                   ))}
                 </div>
@@ -372,9 +397,10 @@ export default function ProjectsSection() {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer"
+            disabled={isSaving}
+            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            {editingProject ? 'Save Changes' : 'Add Project'}
+            {isSaving ? 'Saving…' : editingProject ? 'Save Changes' : 'Add Project'}
           </button>
         </form>
       </Modal>
@@ -390,6 +416,8 @@ export default function ProjectsSection() {
         title={
           pendingAction?.type === 'delete'
             ? 'Confirm Deletion'
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Verify Password'
             : pendingAction?.type === 'add'
             ? 'Add Project'
             : 'Edit Project'
@@ -397,6 +425,8 @@ export default function ProjectsSection() {
         description={
           pendingAction?.type === 'delete'
             ? `Please enter the password to delete "${pendingAction?.payload?.title}".`
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Your session expired. Please re-enter the password to return to your project form.'
             : pendingAction?.type === 'add'
             ? 'Please enter the password to add a new project.'
             : `Please enter the password to edit "${pendingAction?.payload?.title}".`
@@ -404,7 +434,7 @@ export default function ProjectsSection() {
         confirmText={
           pendingAction?.type === 'delete'
             ? 'Delete'
-            : pendingAction?.type === 'add'
+            : pendingAction?.type === 'add' || pendingAction?.type === 'reauth-submit'
             ? 'Continue'
             : 'Edit'
         }

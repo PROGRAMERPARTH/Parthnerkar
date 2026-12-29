@@ -3,14 +3,14 @@
    Glassmorphism overlay with Framer Motion
    ============================================ */
 
-import { useEffect } from 'react';
+import { useEffect, useId } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { IoClose } from 'react-icons/io5';
 import { useTheme } from '../context/ThemeContext';
 
 export default function Modal({ isOpen, onClose, title, children }) {
   const { isDark } = useTheme();
-  const titleId = 'modal-title';
+  const titleId = useId();
 
   useEffect(() => {
     if (!isOpen) return undefined;

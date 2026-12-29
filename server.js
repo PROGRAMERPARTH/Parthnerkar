@@ -1,31 +1,48 @@
 /* ============================================
    server.js — Express server for Portfolio Builder
-   Serves the production build on localhost
+   Serves API + Vite dev middleware (or production dist build)
+   Uses PostgreSQL when DATABASE_URL is configured, otherwise
+   falls back to local data/database.json for local development.
    ============================================ */
 
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import fs from 'fs';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
-
-// Load environment variables
-dotenv.config();
+import { createStore, normalizeProficiency, normalizeHttpUrl } from './db.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Load environment variables relative to server.js (works from any cwd)
+dotenv.config({ path: path.join(__dirname, '.env') });
+
 const app = express();
 const isDevelopment = process.argv.includes('--dev');
 const PORT = process.env.PORT || (isDevelopment ? 5173 : 3000);
-const useSecureCookies = process.env.NODE_ENV === 'production' && !isDevelopment;
 const SESSION_COOKIE = 'portfolio_admin_session';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
-const sessions = new Map();
 const loginAttempts = new Map();
+
+const DB_FILE = process.env.DB_FILE
+  ? path.resolve(process.env.DB_FILE)
+  : path.join(__dirname, 'data', 'database.json');
+
+const store = createStore({
+  databaseUrl: process.env.DATABASE_URL,
+  dbFile: DB_FILE,
+});
+
+function shouldUseSecureCookie(req) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
 
 // ---------- Middleware ----------
 app.use(express.json());
@@ -41,6 +58,12 @@ app.use((req, res, next) => {
   next();
 });
 
+// Never cache API responses (prevents stale portfolio data or auth state)
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
 function getCookie(req, name) {
   const cookies = req.headers.cookie || '';
   const prefix = `${name}=`;
@@ -48,16 +71,10 @@ function getCookie(req, name) {
   return entry ? decodeURIComponent(entry.slice(prefix.length)) : null;
 }
 
-function getSession(req) {
+async function hasValidSession(req) {
   const token = getCookie(req, SESSION_COOKIE);
-  if (!token) return null;
-
-  const session = sessions.get(token);
-  if (!session || session.expiresAt <= Date.now()) {
-    sessions.delete(token);
-    return null;
-  }
-  return session;
+  if (!token) return false;
+  return store.hasValidSession(token);
 }
 
 function getClientKey(req) {
@@ -95,11 +112,16 @@ function passwordMatches(password) {
   return expected.length === received.length && crypto.timingSafeEqual(expected, received);
 }
 
-app.get('/api/auth/session', (req, res) => {
-  res.json({ authenticated: Boolean(getSession(req)) });
+app.get('/api/auth/session', async (req, res) => {
+  try {
+    res.json({ authenticated: await hasValidSession(req) });
+  } catch (err) {
+    console.error('Error checking auth session:', err);
+    res.json({ authenticated: false });
+  }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   if (!process.env.ADMIN_PASSWORD && !process.env.VITE_ADMIN_PASSWORD) {
     return res.status(503).json({ error: 'Admin authentication is not configured on the server.' });
   }
@@ -112,83 +134,47 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, { expiresAt: Date.now() + SESSION_TTL_MS });
+  await store.createSession(token, Date.now() + SESSION_TTL_MS);
   loginAttempts.delete(getClientKey(req));
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'strict',
-    secure: useSecureCookies,
+    secure: shouldUseSecureCookie(req),
     maxAge: SESSION_TTL_MS,
     path: '/',
   });
   return res.json({ authenticated: true });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   const token = getCookie(req, SESSION_COOKIE);
-  if (token) sessions.delete(token);
-  res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', secure: useSecureCookies, path: '/' });
+  if (token) await store.deleteSession(token);
+  res.clearCookie(SESSION_COOKIE, {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure: shouldUseSecureCookie(req),
+    path: '/',
+  });
   res.status(204).end();
 });
 
-// ---------- Serve static files from Vite build ----------
+// ---------- Health Check ----------
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     message: 'Portfolio Builder server is running!',
+    storage: store.type,
     timestamp: new Date().toISOString(),
   });
 });
 
-// ---------- Server Database Configuration ----------
-const DB_FILE = path.join(__dirname, 'data', 'database.json');
-
-function readDatabase() {
+async function requireAdmin(req, res, next) {
   try {
-    if (!fs.existsSync(DB_FILE)) {
-      const initial = { skills: [], projects: [], certificates: [] };
-      fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-      fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2), 'utf8');
-      return initial;
-    }
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
-    const data = JSON.parse(raw);
-    return {
-      skills: Array.isArray(data.skills) ? data.skills : [],
-      projects: Array.isArray(data.projects) ? data.projects : [],
-      certificates: Array.isArray(data.certificates) ? data.certificates : [],
-    };
+    if (await hasValidSession(req)) return next();
   } catch (err) {
-    console.error('Error reading database file:', err);
-    return { skills: [], projects: [], certificates: [] };
+    console.error('Session verification error:', err);
+    return res.status(500).json({ error: 'Failed to verify authentication session.' });
   }
-}
-
-function writeDatabase(data) {
-  try {
-    fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-    const tmpFile = `${DB_FILE}.${Date.now()}.tmp`;
-    const payload = JSON.stringify(
-      {
-        skills: Array.isArray(data.skills) ? data.skills : [],
-        projects: Array.isArray(data.projects) ? data.projects : [],
-        certificates: Array.isArray(data.certificates) ? data.certificates : [],
-      },
-      null,
-      2
-    );
-    fs.writeFileSync(tmpFile, payload, 'utf8');
-    fs.renameSync(tmpFile, DB_FILE);
-    return true;
-  } catch (err) {
-    console.error('Error writing database file:', err);
-    return false;
-  }
-}
-
-function requireAdmin(req, res, next) {
-  const session = getSession(req);
-  if (session) return next();
 
   const directPassword = req.headers['x-admin-password'] || req.body?.adminPassword;
   if (directPassword && passwordMatches(directPassword)) {
@@ -199,140 +185,209 @@ function requireAdmin(req, res, next) {
 }
 
 // Public endpoint: Fetch all portfolio data for any visitor
-app.get('/api/data', (req, res) => {
-  const db = readDatabase();
-  res.json(db);
+app.get('/api/data', async (req, res) => {
+  try {
+    const data = await store.getAllData();
+    res.json(data);
+  } catch (err) {
+    console.error('Error reading portfolio data:', err);
+    res.status(500).json({ error: 'Failed to read the server database.' });
+  }
 });
 
 // ---------- Skills CRUD Endpoints ----------
-app.post('/api/skills', requireAdmin, (req, res) => {
-  const { name, category, proficiency } = req.body;
+app.post('/api/skills', requireAdmin, async (req, res) => {
+  const { name, category, proficiency } = req.body || {};
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'Skill name is required.' });
   }
-  const db = readDatabase();
-  const newSkill = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
-    name: name.trim(),
-    category: category || 'General',
-    proficiency: Number(proficiency) || 80,
-  };
-  db.skills.push(newSkill);
-  writeDatabase(db);
-  res.status(201).json(newSkill);
-});
-
-app.put('/api/skills/:id', requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const db = readDatabase();
-  const index = db.skills.findIndex((s) => String(s.id) === String(id));
-  if (index === -1) {
-    return res.status(404).json({ error: 'Skill not found.' });
+  try {
+    const created = await store.createSkill({
+      name: name.trim(),
+      category: typeof category === 'string' && category.trim() ? category.trim() : 'General',
+      proficiency: normalizeProficiency(proficiency, 80),
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('Error creating skill:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
   }
-  db.skills[index] = {
-    ...db.skills[index],
-    name: req.body.name ? req.body.name.trim() : db.skills[index].name,
-    category: req.body.category || db.skills[index].category,
-    proficiency: req.body.proficiency !== undefined ? Number(req.body.proficiency) : db.skills[index].proficiency,
-  };
-  writeDatabase(db);
-  res.json(db.skills[index]);
 });
 
-app.delete('/api/skills/:id', requireAdmin, (req, res) => {
+app.put('/api/skills/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
-  const db = readDatabase();
-  db.skills = db.skills.filter((s) => String(s.id) !== String(id));
-  writeDatabase(db);
-  res.json({ success: true });
+  const body = req.body || {};
+  const patch = {};
+
+  if (body.name !== undefined) {
+    const nextName = String(body.name).trim();
+    if (!nextName) return res.status(400).json({ error: 'Skill name is required.' });
+    patch.name = nextName;
+  }
+  if (typeof body.category === 'string' && body.category.trim()) {
+    patch.category = body.category.trim();
+  }
+  if (body.proficiency !== undefined) {
+    patch.proficiency = normalizeProficiency(body.proficiency, 80);
+  }
+
+  try {
+    const updated = await store.updateSkill(id, patch);
+    if (!updated) return res.status(404).json({ error: 'Skill not found.' });
+    res.json(updated);
+  } catch (err) {
+    console.error('Error updating skill:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
+});
+
+app.delete('/api/skills/:id', requireAdmin, async (req, res) => {
+  try {
+    const deleted = await store.deleteSkill(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Skill not found.' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error deleting skill:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
 });
 
 // ---------- Projects CRUD Endpoints ----------
-app.post('/api/projects', requireAdmin, (req, res) => {
-  const { title, description, techStack, githubUrl, liveUrl } = req.body;
+app.post('/api/projects', requireAdmin, async (req, res) => {
+  const { title, description, techStack, githubUrl, liveUrl } = req.body || {};
   if (!title || typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Project title is required.' });
   }
-  const db = readDatabase();
-  const newProject = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
-    title: title.trim(),
-    description: description ? description.trim() : '',
-    techStack: techStack ? techStack.trim() : '',
-    githubUrl: githubUrl ? githubUrl.trim() : '',
-    liveUrl: liveUrl ? liveUrl.trim() : '',
-  };
-  db.projects.push(newProject);
-  writeDatabase(db);
-  res.status(201).json(newProject);
-});
-
-app.put('/api/projects/:id', requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const db = readDatabase();
-  const index = db.projects.findIndex((p) => String(p.id) === String(id));
-  if (index === -1) {
-    return res.status(404).json({ error: 'Project not found.' });
+  let safeGithubUrl = '';
+  let safeLiveUrl = '';
+  try {
+    safeGithubUrl = normalizeHttpUrl(githubUrl);
+    safeLiveUrl = normalizeHttpUrl(liveUrl);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
   }
-  db.projects[index] = {
-    ...db.projects[index],
-    ...req.body,
-    id: db.projects[index].id,
-  };
-  writeDatabase(db);
-  res.json(db.projects[index]);
+
+  try {
+    const created = await store.createProject({
+      title: title.trim(),
+      description: typeof description === 'string' ? description.trim() : '',
+      techStack: typeof techStack === 'string' ? techStack.trim() : '',
+      githubUrl: safeGithubUrl,
+      liveUrl: safeLiveUrl,
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('Error creating project:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
 });
 
-app.delete('/api/projects/:id', requireAdmin, (req, res) => {
+app.put('/api/projects/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
-  const db = readDatabase();
-  db.projects = db.projects.filter((p) => String(p.id) !== String(id));
-  writeDatabase(db);
-  res.json({ success: true });
+  const body = req.body || {};
+  const patch = {};
+
+  if (body.title !== undefined) {
+    const nextTitle = String(body.title).trim();
+    if (!nextTitle) return res.status(400).json({ error: 'Project title is required.' });
+    patch.title = nextTitle;
+  }
+  if (body.description !== undefined) patch.description = String(body.description).trim();
+  if (body.techStack !== undefined) patch.techStack = String(body.techStack).trim();
+  try {
+    if (body.githubUrl !== undefined) patch.githubUrl = normalizeHttpUrl(body.githubUrl);
+    if (body.liveUrl !== undefined) patch.liveUrl = normalizeHttpUrl(body.liveUrl);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  try {
+    const updated = await store.updateProject(id, patch);
+    if (!updated) return res.status(404).json({ error: 'Project not found.' });
+    res.json(updated);
+  } catch (err) {
+    console.error('Error updating project:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
+});
+
+app.delete('/api/projects/:id', requireAdmin, async (req, res) => {
+  try {
+    const deleted = await store.deleteProject(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Project not found.' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error deleting project:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
 });
 
 // ---------- Certificates CRUD Endpoints ----------
-app.post('/api/certificates', requireAdmin, (req, res) => {
-  const { title, issuer, date, fileUrl, description } = req.body;
+app.post('/api/certificates', requireAdmin, async (req, res) => {
+  const { title, issuer, date, fileUrl, description } = req.body || {};
   if (!title || typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Certificate title is required.' });
   }
-  const db = readDatabase();
-  const newCert = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
-    title: title.trim(),
-    issuer: issuer ? issuer.trim() : '',
-    date: date || '',
-    fileUrl: fileUrl ? fileUrl.trim() : '',
-    description: description ? description.trim() : '',
-  };
-  db.certificates.push(newCert);
-  writeDatabase(db);
-  res.status(201).json(newCert);
-});
-
-app.put('/api/certificates/:id', requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const db = readDatabase();
-  const index = db.certificates.findIndex((c) => String(c.id) === String(id));
-  if (index === -1) {
-    return res.status(404).json({ error: 'Certificate not found.' });
+  let safeFileUrl = '';
+  try {
+    safeFileUrl = normalizeHttpUrl(fileUrl);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
   }
-  db.certificates[index] = {
-    ...db.certificates[index],
-    ...req.body,
-    id: db.certificates[index].id,
-  };
-  writeDatabase(db);
-  res.json(db.certificates[index]);
+
+  try {
+    const created = await store.createCertificate({
+      title: title.trim(),
+      issuer: typeof issuer === 'string' ? issuer.trim() : '',
+      date: typeof date === 'string' ? date.trim() : '',
+      fileUrl: safeFileUrl,
+      description: typeof description === 'string' ? description.trim() : '',
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('Error creating certificate:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
 });
 
-app.delete('/api/certificates/:id', requireAdmin, (req, res) => {
+app.put('/api/certificates/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
-  const db = readDatabase();
-  db.certificates = db.certificates.filter((c) => String(c.id) !== String(id));
-  writeDatabase(db);
-  res.json({ success: true });
+  const body = req.body || {};
+  const patch = {};
+
+  if (body.title !== undefined) {
+    const nextTitle = String(body.title).trim();
+    if (!nextTitle) return res.status(400).json({ error: 'Certificate title is required.' });
+    patch.title = nextTitle;
+  }
+  if (body.issuer !== undefined) patch.issuer = String(body.issuer).trim();
+  if (body.date !== undefined) patch.date = String(body.date).trim();
+  if (body.description !== undefined) patch.description = String(body.description).trim();
+  try {
+    if (body.fileUrl !== undefined) patch.fileUrl = normalizeHttpUrl(body.fileUrl);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  try {
+    const updated = await store.updateCertificate(id, patch);
+    if (!updated) return res.status(404).json({ error: 'Certificate not found.' });
+    res.json(updated);
+  } catch (err) {
+    console.error('Error updating certificate:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
+});
+
+app.delete('/api/certificates/:id', requireAdmin, async (req, res) => {
+  try {
+    const deleted = await store.deleteCertificate(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Certificate not found.' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Error deleting certificate:', err);
+    res.status(500).json({ error: 'Failed to save changes to the server database.' });
+  }
 });
 
 // API routes must never fall through to the SPA document.
@@ -356,6 +411,7 @@ if (isDevelopment) {
 
 // Keep malformed requests and unexpected server errors from exposing Express
 // development stack traces to API callers.
+// eslint-disable-next-line no-unused-vars
 app.use((error, req, res, next) => {
   if (error instanceof SyntaxError && 'body' in error) {
     return res.status(400).json({ error: 'Invalid JSON payload.' });
@@ -365,8 +421,35 @@ app.use((error, req, res, next) => {
 });
 
 // ---------- Start server ----------
-app.listen(PORT, () => {
-  console.log(`\n🚀 Portfolio Builder is live!`);
-  console.log(`   Local:   http://localhost:${PORT}`);
-  console.log(`   Health:  http://localhost:${PORT}/api/health\n`);
-});
+async function startServer() {
+  try {
+    await store.init();
+  } catch (err) {
+    console.error(`Failed to initialize ${store.type} storage:`, err);
+    process.exit(1);
+  }
+
+  if (store.type === 'file' && process.env.RENDER) {
+    console.warn(
+      '⚠️  WARNING: Running on Render without DATABASE_URL. Local file storage resets when the service sleeps, restarts, or redeploys.'
+    );
+  }
+
+  const server = app.listen(PORT, () => {
+    console.log(`\n🚀 Portfolio Builder is live!`);
+    console.log(`   Local:   http://localhost:${PORT}`);
+    console.log(`   Health:  http://localhost:${PORT}/api/health`);
+    console.log(`   Storage: ${store.type}\n`);
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await store.close();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+startServer();

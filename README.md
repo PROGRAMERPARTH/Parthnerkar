@@ -58,5 +58,16 @@ Make sure you have [Node.js](https://nodejs.org/) installed on your machine.
 ## 🔒 Security
 Editing actions are protected by a server-side, HTTP-only session. Set `ADMIN_PASSWORD` in the server environment; do not expose an admin secret through a `VITE_` variable. The server accepts an existing `VITE_ADMIN_PASSWORD` only as a backwards-compatible fallback, but new deployments should migrate to `ADMIN_PASSWORD`.
 
+## 🗄️ Persistent Storage on Render
+Render's Free plan uses an ephemeral filesystem, so `data/database.json` is wiped whenever the service sleeps, restarts, or redeploys.
+
+To keep Skills, Projects, and Certificates permanently on Render:
+1. Create a free PostgreSQL database on [Neon](https://neon.tech/) or [Supabase](https://supabase.com/) (or Render Postgres).
+2. In your Render Web Service → **Environment**, add `DATABASE_URL` with your PostgreSQL connection string.
+3. Redeploy your service. Tables (`skills`, `projects`, `certificates`, and `admin_sessions`) are created automatically on startup.
+4. Visit `/api/health` on your live site and confirm `"storage": "postgres"`.
+
+When `DATABASE_URL` is not set (such as local development), the server automatically falls back to `data/database.json`.
+
 ## 📄 License
 This project is open-source and available under the MIT License.

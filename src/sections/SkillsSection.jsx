@@ -26,15 +26,28 @@ const EMPTY_FORM = { name: '', category: 'Programming', proficiency: 80 };
 
 export default function SkillsSection() {
   const { isDark } = useTheme();
-  const { isAuthenticated, skills, addSkill, updateSkill, deleteSkill } = useData();
+  const { skills, addSkill, updateSkill, deleteSkill } = useData();
   const [modalOpen, setModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState(null);
   const [editingSkill, setEditingSkill] = useState(null); // null = add mode
   const [form, setForm] = useState(EMPTY_FORM);
+  const [isSaving, setIsSaving] = useState(false);
+
+  // Include any custom/unknown categories so no saved skill is ever hidden
+  const visibleCategories = [
+    ...CATEGORIES,
+    ...Array.from(
+      new Set(
+        skills
+          .map((s) => s.category)
+          .filter((cat) => cat && !CATEGORIES.includes(cat))
+      )
+    ),
+  ];
 
   // ---- Handlers ----
-  const executeAction = (action) => {
+  const executeAction = async (action) => {
     if (!action) return;
     if (action.type === 'add') {
       setEditingSkill(null);
@@ -43,19 +56,30 @@ export default function SkillsSection() {
     } else if (action.type === 'edit') {
       const skill = action.payload;
       setEditingSkill(skill);
-      setForm({ name: skill.name, category: skill.category, proficiency: skill.proficiency });
+      setForm({
+        name: skill.name || '',
+        category: skill.category || 'Programming',
+        proficiency: Number(skill.proficiency) || 80,
+      });
       setModalOpen(true);
     } else if (action.type === 'delete') {
       const { id, name } = action.payload;
-      deleteSkill(id);
-      toast.success(`"${name}" deleted`);
+      const result = await deleteSkill(id);
+      if (result.success) {
+        toast.success(`"${name}" deleted`);
+      } else {
+        toast.error(result.error || `Failed to delete "${name}"`);
+      }
+    } else if (action.type === 'reauth-submit') {
+      setModalOpen(true);
     }
   };
 
   const executePendingAction = () => {
-    executeAction(pendingAction);
+    const action = pendingAction;
     setPendingAction(null);
     setAuthModalOpen(false);
+    executeAction(action);
   };
 
   const requireAuth = (action) => {
@@ -67,20 +91,33 @@ export default function SkillsSection() {
   const openAdd = () => requireAuth({ type: 'add' });
   const openEdit = (skill) => requireAuth({ type: 'edit', payload: skill });
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!form.name.trim()) {
       toast.error('Skill name is required');
       return;
     }
-    if (editingSkill) {
-      updateSkill(editingSkill.id, form);
-      toast.success('Skill updated!');
-    } else {
-      addSkill(form);
-      toast.success('Skill added!');
+    setIsSaving(true);
+    const result = editingSkill
+      ? await updateSkill(editingSkill.id, form)
+      : await addSkill(form);
+    setIsSaving(false);
+
+    if (result.success) {
+      toast.success(editingSkill ? 'Skill updated!' : 'Skill added!');
+      setModalOpen(false);
+      return;
     }
-    setModalOpen(false);
+
+    if (result.status === 401) {
+      toast.error('Your session expired. Please verify your password and click Save again.');
+      setModalOpen(false);
+      requireAuth({ type: 'reauth-submit' });
+      return;
+    }
+
+    toast.error(result.error || 'Failed to save skill to database.');
   };
 
   const handleDelete = (id, name) => {
@@ -103,8 +140,8 @@ export default function SkillsSection() {
       </div>
 
       {/* Categorized skills */}
-      {CATEGORIES.map((cat) => {
-        const catSkills = skills.filter((s) => s.category === cat);
+      {visibleCategories.map((cat) => {
+        const catSkills = skills.filter((s) => (s.category || 'General') === cat);
         if (catSkills.length === 0) return null;
         const colors = CATEGORY_COLORS[cat] || CATEGORY_COLORS['Programming'];
 
@@ -271,9 +308,10 @@ export default function SkillsSection() {
           {/* Submit */}
           <button
             type="submit"
-            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer"
+            disabled={isSaving}
+            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            {editingSkill ? 'Save Changes' : 'Add Skill'}
+            {isSaving ? 'Saving…' : editingSkill ? 'Save Changes' : 'Add Skill'}
           </button>
         </form>
       </Modal>
@@ -289,6 +327,8 @@ export default function SkillsSection() {
         title={
           pendingAction?.type === 'delete'
             ? 'Confirm Deletion'
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Verify Password'
             : pendingAction?.type === 'add'
             ? 'Add Skill'
             : 'Edit Skill'
@@ -296,6 +336,8 @@ export default function SkillsSection() {
         description={
           pendingAction?.type === 'delete'
             ? `Please enter the password to delete "${pendingAction?.payload?.name}".`
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Your session expired. Please re-enter the password to return to your skill form.'
             : pendingAction?.type === 'add'
             ? 'Please enter the password to add a new skill.'
             : `Please enter the password to edit "${pendingAction?.payload?.name}".`
@@ -303,7 +345,7 @@ export default function SkillsSection() {
         confirmText={
           pendingAction?.type === 'delete'
             ? 'Delete'
-            : pendingAction?.type === 'add'
+            : pendingAction?.type === 'add' || pendingAction?.type === 'reauth-submit'
             ? 'Continue'
             : 'Edit'
         }

@@ -24,15 +24,16 @@ const EMPTY_FORM = { title: '', issuer: '', description: '', fileUrl: '' };
 
 export default function CertificatesSection() {
   const { isDark } = useTheme();
-  const { isAuthenticated, certificates, addCertificate, updateCertificate, deleteCertificate } = useData();
+  const { certificates, addCertificate, updateCertificate, deleteCertificate } = useData();
   const [modalOpen, setModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState(null);
   const [editingCert, setEditingCert] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [isSaving, setIsSaving] = useState(false);
 
   // ---- Handlers ----
-  const executeAction = (action) => {
+  const executeAction = async (action) => {
     if (!action) return;
     if (action.type === 'add') {
       setEditingCert(null);
@@ -41,19 +42,31 @@ export default function CertificatesSection() {
     } else if (action.type === 'edit') {
       const cert = action.payload;
       setEditingCert(cert);
-      setForm({ title: cert.title, issuer: cert.issuer, description: cert.description, fileUrl: cert.fileUrl });
+      setForm({
+        title: cert.title || '',
+        issuer: cert.issuer || '',
+        description: cert.description || '',
+        fileUrl: cert.fileUrl || '',
+      });
       setModalOpen(true);
     } else if (action.type === 'delete') {
       const { id, title } = action.payload;
-      deleteCertificate(id);
-      toast.success(`"${title}" deleted`);
+      const result = await deleteCertificate(id);
+      if (result.success) {
+        toast.success(`"${title}" deleted`);
+      } else {
+        toast.error(result.error || `Failed to delete "${title}"`);
+      }
+    } else if (action.type === 'reauth-submit') {
+      setModalOpen(true);
     }
   };
 
   const executePendingAction = () => {
-    executeAction(pendingAction);
+    const action = pendingAction;
     setPendingAction(null);
     setAuthModalOpen(false);
+    executeAction(action);
   };
 
   const requireAuth = (action) => {
@@ -65,8 +78,9 @@ export default function CertificatesSection() {
   const openAdd = () => requireAuth({ type: 'add' });
   const openEdit = (cert) => requireAuth({ type: 'edit', payload: cert });
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!form.title.trim() || !form.issuer.trim() || !form.description.trim()) {
       toast.error('Certificate title, issuer, and description are required');
       return;
@@ -77,14 +91,26 @@ export default function CertificatesSection() {
       return;
     }
     const certificate = { ...form, fileUrl: fileUrl || '' };
-    if (editingCert) {
-      updateCertificate(editingCert.id, certificate);
-      toast.success('Certificate updated!');
-    } else {
-      addCertificate(certificate);
-      toast.success('Certificate added!');
+    setIsSaving(true);
+    const result = editingCert
+      ? await updateCertificate(editingCert.id, certificate)
+      : await addCertificate(certificate);
+    setIsSaving(false);
+
+    if (result.success) {
+      toast.success(editingCert ? 'Certificate updated!' : 'Certificate added!');
+      setModalOpen(false);
+      return;
     }
-    setModalOpen(false);
+
+    if (result.status === 401) {
+      toast.error('Your session expired. Please verify your password and click Save again.');
+      setModalOpen(false);
+      requireAuth({ type: 'reauth-submit' });
+      return;
+    }
+
+    toast.error(result.error || 'Failed to save certificate to database.');
   };
 
   const handleDelete = (id, title) => {
@@ -289,9 +315,10 @@ export default function CertificatesSection() {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer"
+            disabled={isSaving}
+            className="w-full py-3 rounded-xl font-semibold text-white bg-gradient-to-r from-primary-500 to-accent-500 shadow-lg shadow-primary-500/25 hover:shadow-primary-500/40 transition-shadow cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            {editingCert ? 'Save Changes' : 'Add Certificate'}
+            {isSaving ? 'Saving…' : editingCert ? 'Save Changes' : 'Add Certificate'}
           </button>
         </form>
       </Modal>
@@ -307,6 +334,8 @@ export default function CertificatesSection() {
         title={
           pendingAction?.type === 'delete'
             ? 'Confirm Deletion'
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Verify Password'
             : pendingAction?.type === 'add'
             ? 'Add Certificate'
             : 'Edit Certificate'
@@ -314,6 +343,8 @@ export default function CertificatesSection() {
         description={
           pendingAction?.type === 'delete'
             ? `Please enter the password to delete "${pendingAction?.payload?.title}".`
+            : pendingAction?.type === 'reauth-submit'
+            ? 'Your session expired. Please re-enter the password to return to your certificate form.'
             : pendingAction?.type === 'add'
             ? 'Please enter the password to add a new certificate.'
             : `Please enter the password to edit "${pendingAction?.payload?.title}".`
@@ -321,7 +352,7 @@ export default function CertificatesSection() {
         confirmText={
           pendingAction?.type === 'delete'
             ? 'Delete'
-            : pendingAction?.type === 'add'
+            : pendingAction?.type === 'add' || pendingAction?.type === 'reauth-submit'
             ? 'Continue'
             : 'Edit'
         }

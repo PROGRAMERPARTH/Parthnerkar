@@ -1,41 +1,26 @@
 /* ============================================
-   Data Context — Manages skills, projects, 
-   certificates with Server Database & LocalStorage sync
+   Data Context — Manages skills, projects,
+   certificates with Server Database as source
+   of truth and LocalStorage read cache
    ============================================ */
 
-import { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 
 const DataContext = createContext(null);
 
-// ---- Default seed data (empty - demo data removed) ----
-const DEFAULT_SKILLS = [];
-const DEFAULT_PROJECTS = [];
-const DEFAULT_CERTIFICATES = [];
-
-const DEMO_SKILL_NAMES = new Set([
-  'Python', 'JavaScript', 'C++', 'Java', 'React.js', 'Node.js',
-  'Tailwind CSS', 'HTML/CSS', 'Git & GitHub', 'Docker', 'TensorFlow', 'VS Code',
-]);
-const DEMO_PROJECT_TITLES = new Set([
-  'AI Chatbot Platform', 'E-Commerce Dashboard', 'Portfolio Builder',
-]);
-const DEMO_CERT_TITLES = new Set([
-  'Deep Learning Specialization', 'AWS Cloud Practitioner', 'React Developer Certificate',
-]);
-
-// ---- Helper: generate unique IDs ----
-const generateId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const STORAGE_KEYS = {
+  skills: 'portfolio_skills',
+  projects: 'portfolio_projects',
+  certificates: 'portfolio_certificates',
+};
 
 // ---- Helper: LocalStorage read/write ----
-function loadFromStorage(key, fallback, isDemoFilter) {
+function loadFromStorage(key, fallback = []) {
   try {
     const raw = localStorage.getItem(key);
-    const value = raw ? JSON.parse(raw) : fallback;
-    const list = Array.isArray(fallback) && !Array.isArray(value) ? fallback : value;
-    if (Array.isArray(list) && isDemoFilter) {
-      return list.filter((item) => !isDemoFilter(item));
-    }
-    return list;
+    if (!raw) return fallback;
+    const value = JSON.parse(raw);
+    return Array.isArray(value) ? value : fallback;
   } catch {
     return fallback;
   }
@@ -49,24 +34,38 @@ function saveToStorage(key, value) {
   }
 }
 
+async function parseErrorMessage(response, fallback) {
+  try {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const data = await response.json();
+      if (data?.error && typeof data.error === 'string') return data.error;
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return fallback;
+}
+
 // ---- Provider Component ----
 export function DataProvider({ children }) {
-  const [skills, setSkills] = useState(() =>
-    loadFromStorage('portfolio_skills', DEFAULT_SKILLS, (s) => DEMO_SKILL_NAMES.has(s?.name) || ['1','2','3','4','5','6','7','8','9','10','11','12'].includes(String(s?.id)))
-  );
-  const [projects, setProjects] = useState(() =>
-    loadFromStorage('portfolio_projects', DEFAULT_PROJECTS, (p) => DEMO_PROJECT_TITLES.has(p?.title) || ['1','2','3'].includes(String(p?.id)))
-  );
+  const [skills, setSkills] = useState(() => loadFromStorage(STORAGE_KEYS.skills, []));
+  const [projects, setProjects] = useState(() => loadFromStorage(STORAGE_KEYS.projects, []));
   const [certificates, setCertificates] = useState(() =>
-    loadFromStorage('portfolio_certificates', DEFAULT_CERTIFICATES, (c) => DEMO_CERT_TITLES.has(c?.title) || ['1','2','3'].includes(String(c?.id)))
+    loadFromStorage(STORAGE_KEYS.certificates, [])
   );
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isLoadingData, setIsLoadingData] = useState(true);
+  const [dataError, setDataError] = useState(null);
+
+  // Prevents an older in-flight GET /api/data from overwriting newer mutations
+  const mutationVersionRef = useRef(0);
 
   // Check auth session on startup
   useEffect(() => {
     let active = true;
-    fetch('/api/auth/session', { credentials: 'same-origin' })
+    fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' })
       .then((response) => (response.ok ? response.json() : { authenticated: false }))
       .then((data) => {
         if (active) setIsAuthenticated(data.authenticated === true);
@@ -80,19 +79,58 @@ export function DataProvider({ children }) {
     };
   }, []);
 
-  // Fetch initial data from server database
-  useEffect(() => {
-    let active = true;
-    fetch('/api/data')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data) return;
+  const refreshData = useCallback(async () => {
+    const versionAtStart = mutationVersionRef.current;
+    try {
+      const res = await fetch('/api/data', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) {
+        const message = await parseErrorMessage(res, 'Failed to load data from server.');
+        setDataError(message);
+        return { success: false, error: message };
+      }
+      const data = await res.json();
+      if (versionAtStart === mutationVersionRef.current) {
         if (Array.isArray(data.skills)) setSkills(data.skills);
         if (Array.isArray(data.projects)) setProjects(data.projects);
         if (Array.isArray(data.certificates)) setCertificates(data.certificates);
+        setDataError(null);
+      }
+      return { success: true, data };
+    } catch (err) {
+      console.warn('Could not load data from server database, using cached local data:', err);
+      setDataError('Unable to reach the server database. Showing cached data.');
+      return { success: false, error: 'Unable to reach the server database.' };
+    } finally {
+      setIsLoadingData(false);
+    }
+  }, []);
+
+  // Fetch initial data from server database
+  useEffect(() => {
+    let active = true;
+    const versionAtStart = mutationVersionRef.current;
+
+    fetch('/api/data', { credentials: 'same-origin', cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(await parseErrorMessage(res, 'Failed to load data from server.'));
+        }
+        return res.json();
+      })
+      .then((data) => {
+        if (!active || versionAtStart !== mutationVersionRef.current) return;
+        if (Array.isArray(data.skills)) setSkills(data.skills);
+        if (Array.isArray(data.projects)) setProjects(data.projects);
+        if (Array.isArray(data.certificates)) setCertificates(data.certificates);
+        setDataError(null);
       })
       .catch((err) => {
+        if (!active) return;
         console.warn('Could not load data from server database, using cached local data:', err);
+        setDataError(err?.message || 'Unable to reach the server database.');
+      })
+      .finally(() => {
+        if (active) setIsLoadingData(false);
       });
 
     return () => {
@@ -100,12 +138,13 @@ export function DataProvider({ children }) {
     };
   }, []);
 
-  const authenticate = async (password) => {
+  const authenticate = useCallback(async (password) => {
     try {
       const response = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
+        cache: 'no-store',
         body: JSON.stringify({ password }),
       });
       const data = await response.json().catch(() => ({}));
@@ -117,171 +156,226 @@ export function DataProvider({ children }) {
     } catch {
       return { success: false, error: 'Unable to reach the authentication service.' };
     }
-  };
+  }, []);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
     } catch {
       // ignore network errors on logout
     }
     setIsAuthenticated(false);
-  };
+  }, []);
 
-  // Persist locally whenever state changes as cache
-  useEffect(() => saveToStorage('portfolio_skills', skills), [skills]);
-  useEffect(() => saveToStorage('portfolio_projects', projects), [projects]);
-  useEffect(() => saveToStorage('portfolio_certificates', certificates), [certificates]);
+  // Persist server-synced state locally as a fast read cache
+  useEffect(() => saveToStorage(STORAGE_KEYS.skills, skills), [skills]);
+  useEffect(() => saveToStorage(STORAGE_KEYS.projects, projects), [projects]);
+  useEffect(() => saveToStorage(STORAGE_KEYS.certificates, certificates), [certificates]);
+
+  // Shared helper for server-backed CRUD mutations (never silently fakes local-only saves)
+  const mutateServer = useCallback(async (url, options, fallbackError) => {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401) {
+        setIsAuthenticated(false);
+      }
+      if (!res.ok) {
+        const error = await parseErrorMessage(res, fallbackError);
+        return { success: false, status: res.status, error };
+      }
+      const data = await res.json().catch(() => null);
+      return { success: true, status: res.status, data };
+    } catch (err) {
+      console.error(fallbackError, err);
+      return {
+        success: false,
+        status: 0,
+        error: 'Unable to reach the server. Please make sure the backend server is running.',
+      };
+    }
+  }, []);
 
   // ---- Skills CRUD ----
-  const addSkill = useCallback(async (skill) => {
-    try {
-      const res = await fetch('/api/skills', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(skill),
-      });
-      if (res.ok) {
-        const created = await res.json();
-        setSkills((prev) => [...prev, created]);
-        return created;
+  const addSkill = useCallback(
+    async (skill) => {
+      const result = await mutateServer(
+        '/api/skills',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(skill),
+        },
+        'Failed to save skill to server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setSkills((prev) => [...prev, result.data]);
       }
-    } catch (err) {
-      console.error('Error saving skill to server database:', err);
-    }
-    const local = { ...skill, id: generateId() };
-    setSkills((prev) => [...prev, local]);
-    return local;
-  }, []);
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const updateSkill = useCallback(async (id, updated) => {
-    try {
-      await fetch(`/api/skills/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(updated),
-      });
-    } catch (err) {
-      console.error('Error updating skill in server database:', err);
-    }
-    setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, ...updated } : s)));
-  }, []);
+  const updateSkill = useCallback(
+    async (id, updated) => {
+      const result = await mutateServer(
+        `/api/skills/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        },
+        'Failed to update skill in server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setSkills((prev) => prev.map((s) => (String(s.id) === String(id) ? result.data : s)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const deleteSkill = useCallback(async (id) => {
-    try {
-      await fetch(`/api/skills/${id}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-      });
-    } catch (err) {
-      console.error('Error deleting skill from server database:', err);
-    }
-    setSkills((prev) => prev.filter((s) => s.id !== id));
-  }, []);
+  const deleteSkill = useCallback(
+    async (id) => {
+      const result = await mutateServer(
+        `/api/skills/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        'Failed to delete skill from server database.'
+      );
+      if (result.success) {
+        mutationVersionRef.current += 1;
+        setSkills((prev) => prev.filter((s) => String(s.id) !== String(id)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
   // ---- Projects CRUD ----
-  const addProject = useCallback(async (project) => {
-    try {
-      const res = await fetch('/api/projects', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(project),
-      });
-      if (res.ok) {
-        const created = await res.json();
-        setProjects((prev) => [...prev, created]);
-        return created;
+  const addProject = useCallback(
+    async (project) => {
+      const result = await mutateServer(
+        '/api/projects',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(project),
+        },
+        'Failed to save project to server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setProjects((prev) => [...prev, result.data]);
       }
-    } catch (err) {
-      console.error('Error saving project to server database:', err);
-    }
-    const local = { ...project, id: generateId() };
-    setProjects((prev) => [...prev, local]);
-    return local;
-  }, []);
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const updateProject = useCallback(async (id, updated) => {
-    try {
-      await fetch(`/api/projects/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(updated),
-      });
-    } catch (err) {
-      console.error('Error updating project in server database:', err);
-    }
-    setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, ...updated } : p)));
-  }, []);
+  const updateProject = useCallback(
+    async (id, updated) => {
+      const result = await mutateServer(
+        `/api/projects/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        },
+        'Failed to update project in server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setProjects((prev) => prev.map((p) => (String(p.id) === String(id) ? result.data : p)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const deleteProject = useCallback(async (id) => {
-    try {
-      await fetch(`/api/projects/${id}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-      });
-    } catch (err) {
-      console.error('Error deleting project from server database:', err);
-    }
-    setProjects((prev) => prev.filter((p) => p.id !== id));
-  }, []);
+  const deleteProject = useCallback(
+    async (id) => {
+      const result = await mutateServer(
+        `/api/projects/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        'Failed to delete project from server database.'
+      );
+      if (result.success) {
+        mutationVersionRef.current += 1;
+        setProjects((prev) => prev.filter((p) => String(p.id) !== String(id)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
   // ---- Certificates CRUD ----
-  const addCertificate = useCallback(async (cert) => {
-    try {
-      const res = await fetch('/api/certificates', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(cert),
-      });
-      if (res.ok) {
-        const created = await res.json();
-        setCertificates((prev) => [...prev, created]);
-        return created;
+  const addCertificate = useCallback(
+    async (cert) => {
+      const result = await mutateServer(
+        '/api/certificates',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(cert),
+        },
+        'Failed to save certificate to server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setCertificates((prev) => [...prev, result.data]);
       }
-    } catch (err) {
-      console.error('Error saving certificate to server database:', err);
-    }
-    const local = { ...cert, id: generateId() };
-    setCertificates((prev) => [...prev, local]);
-    return local;
-  }, []);
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const updateCertificate = useCallback(async (id, updated) => {
-    try {
-      await fetch(`/api/certificates/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(updated),
-      });
-    } catch (err) {
-      console.error('Error updating certificate in server database:', err);
-    }
-    setCertificates((prev) => prev.map((c) => (c.id === id ? { ...c, ...updated } : c)));
-  }, []);
+  const updateCertificate = useCallback(
+    async (id, updated) => {
+      const result = await mutateServer(
+        `/api/certificates/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        },
+        'Failed to update certificate in server database.'
+      );
+      if (result.success && result.data) {
+        mutationVersionRef.current += 1;
+        setCertificates((prev) => prev.map((c) => (String(c.id) === String(id) ? result.data : c)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
-  const deleteCertificate = useCallback(async (id) => {
-    try {
-      await fetch(`/api/certificates/${id}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-      });
-    } catch (err) {
-      console.error('Error deleting certificate from server database:', err);
-    }
-    setCertificates((prev) => prev.filter((c) => c.id !== id));
-  }, []);
+  const deleteCertificate = useCallback(
+    async (id) => {
+      const result = await mutateServer(
+        `/api/certificates/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        'Failed to delete certificate from server database.'
+      );
+      if (result.success) {
+        mutationVersionRef.current += 1;
+        setCertificates((prev) => prev.filter((c) => String(c.id) !== String(id)));
+      }
+      return result;
+    },
+    [mutateServer]
+  );
 
   const value = {
     skills, addSkill, updateSkill, deleteSkill,
     projects, addProject, updateProject, deleteProject,
     certificates, addCertificate, updateCertificate, deleteCertificate,
     isAuthenticated, authenticate, logout,
+    isLoadingData, dataError, refreshData,
   };
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>;
